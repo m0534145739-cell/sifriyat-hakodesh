@@ -11,18 +11,18 @@ concurrency:
 jobs:
   discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install PDF reader
-        run: python -m pip install 'pypdf>=5,<7' 'requests>=2.32,<3'
+        run: python -m pip install 'pypdf>=5,<7' 'requests>=2.32,<3' 'beautifulsoup4>=4.12,<5'
       - name: Discover and qualify candidates
         shell: bash
         run: |
-          python - <<'PY'
+          python -u - <<'PY'
           import csv, io, re, json, time, datetime
           from pathlib import Path
           from urllib.parse import quote, urlparse
@@ -30,7 +30,7 @@ jobs:
           from pypdf import PdfReader
           BASE = 'https://archive.org'
           MIN_YEAR = 2000
-          MAX_BYTES = 25 * 1024 * 1024
+          MAX_BYTES = 40 * 1024 * 1024
           MAX_PDFS = 12
           OUT = Path('book-candidates.csv')
           STATE = Path('discovery-state.json')
@@ -58,7 +58,7 @@ jobs:
               with session.get(url,stream=True,timeout=(10,30)) as r:
                   r.raise_for_status()
                   host=urlparse(r.url).hostname or ''
-                  if not (host=='archive.org' or host.endswith('.archive.org')): return None
+                  if not (host=='archive.org' or host.endswith('.archive.org') or host in ('orchotyosher.org','www.orchotyosher.org')): return None
                   if int(r.headers.get('Content-Length') or 0)>MAX_BYTES: return None
                   stream=io.BytesIO()
                   for chunk in r.iter_content(65536):
@@ -125,10 +125,62 @@ jobs:
           STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2))
           print('PDFs tested:',tested,'new candidates:',added,'total:',len(candidates),'temporary errors:',errors)
           if errors and tested==0 and not added: raise RuntimeError('Source errors prevented qualification; retry later')
+          # Official publisher downloads: link only, no rehosting or sync.
+          from bs4 import BeautifulSoup
+          from urllib.parse import urljoin, unquote
+          import hashlib
+          publisher='https://orchotyosher.org/musar-downloads/?lang=he'
+          authors={'מעלות התורה':'רבי אברהם אחי הגר״א','ארחות יושר':'רבי חיים קניבסקי','חובת הלבבות':'רבנו בחיי אבן פקודה','חובות הלבבות':'רבנו בחיי אבן פקודה','ארחות צדיקים':'מחבר לא ידוע','מסילת ישרים':'רבי משה חיים לוצאטו','שערי תשובה':'רבנו יונה גירונדי'}
+          def filekey(url):
+              return re.sub(r'[^א-תa-z0-9]','',unquote(urlparse(url).path).rstrip('/').split('/')[-1].lower())
+          catpath=Path('catalog.csv')
+          with catpath.open(encoding='utf-8-sig',newline='') as f:
+              cr=csv.DictReader(f); catfields=cr.fieldnames; approved=list(cr)
+          already={filekey(r['קישור הורדה']) for r in approved}
+          pub_seen=set(state.get('publisher_seen',[])); pub_checked=0; pub_added=0
+          try:
+              resp=session.get(publisher,timeout=(10,30)); resp.raise_for_status()
+              soup=BeautifulSoup(resp.text,'html.parser')
+              if 'להורדה חופשית' not in soup.get_text(' ',strip=True): raise ValueError('No explicit free download notice')
+              for link in soup.select('a[href]'):
+                  if pub_checked>=6: break
+                  url=urljoin(publisher,link['href'])
+                  if urlparse(url).scheme!='https' or urlparse(url).hostname not in ('orchotyosher.org','www.orchotyosher.org') or not urlparse(url).path.rstrip('/').lower().endswith('.pdf'): continue
+                  key=filekey(url)
+                  if key in already or key in pub_seen: continue
+                  heading=None
+                  for parent in list(link.parents)[:8]:
+                      hs=parent.find_all('h3')
+                      if len(hs)==1 and hs[0].get_text(' ',strip=True) in authors:
+                          heading=hs[0].get_text(' ',strip=True); break
+                      if len(hs)>1: break
+                  if not heading: continue
+                  label=link.get_text(' ',strip=True)
+                  title=heading+(' — כרך '+label if re.fullmatch(r'[א-ת]{1,3}',label) else '')
+                  if any(re.sub('[^א-ת]','',r['שם הספר']).startswith(re.sub('[^א-ת]','',title)) for r in approved):
+                      pub_seen.add(key); continue
+                  pub_checked+=1
+                  try:
+                      time.sleep(1)
+                      pages=qualify(url,0)
+                      pub_seen.add(key)
+                      if not pages: continue
+                      rid='oy:'+hashlib.sha256(key.encode()).hexdigest()[:16]
+                      row=[rid,title,authors[heading],'מוסר','','חיצוני','ארחות יושר',url,url,'המוציא לאור מציע הורדה חופשית; קישור בלבד, לא להפצה מחדש','לא','מהדורת ארחות יושר; עבר בדיקת טקסט עברי. שנת ההוצאה אינה מאומתת.']
+                      approved.append(dict(zip(catfields,row))); already.add(key); pub_added+=1
+                      print('Publisher qualified:',title,pages)
+                  except Exception as e: print('Publisher PDF issue:',type(e).__name__)
+              print('Publisher PDFs tested:',pub_checked,'added:',pub_added)
+          except Exception as e: print('Publisher source unavailable:',type(e).__name__,str(e)[:100])
+          state['publisher_seen']=sorted(pub_seen)
+          if pub_added:
+              with catpath.open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=catfields); w.writeheader(); w.writerows(approved)
+          STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2))
           PY
       - name: Save candidate index, not PDFs
         run: |
           git config user.name 'sifriyat-hakodesh-bot'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add book-candidates.csv discovery-state.json
+          git add book-candidates.csv discovery-state.json catalog.csv
           if git diff --cached --quiet; then echo 'No catalog changes'; else git commit -m 'Discover modern Hebrew Torah PDF candidates'; git push; fi
