@@ -1,0 +1,134 @@
+name: Discover modern Hebrew Torah books
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: discover-books
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PDF reader
+        run: python -m pip install 'pypdf>=5,<7' 'requests>=2.32,<3'
+      - name: Discover and qualify candidates
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv, io, re, json, time, datetime
+          from pathlib import Path
+          from urllib.parse import quote, urlparse
+          import requests
+          from pypdf import PdfReader
+          BASE = 'https://archive.org'
+          MIN_YEAR = 2000
+          MAX_BYTES = 25 * 1024 * 1024
+          MAX_PDFS = 12
+          OUT = Path('book-candidates.csv')
+          STATE = Path('discovery-state.json')
+          FIELDS = ['מזהה','שם הספר','שם המחבר','קטגוריה','שנת הוצאה','סוג מקור','שם המקור','קישור צפייה','קישור הורדה','תנאי שימוש','סנכרון','תקציר','מספר עמודים','מקור הרישיון','סטטוס']
+          session = requests.Session()
+          session.headers['User-Agent'] = 'SifriyatHakodeshCatalog/1.0 (metadata and bounded PDF qualification)'
+          def field(value):
+              return '; '.join(map(str,value)) if isinstance(value,list) else str(value or '')
+          def safe_cell(value):
+              value = str(value or '').replace(chr(0),'').strip()
+              return "'"+value if value.startswith(('=','+','-','@')) else value
+          def cc_license(value):
+              u = urlparse(field(value).strip())
+              return u.scheme in ('https','http') and u.hostname == 'creativecommons.org' and bool(re.match(r'^/(licenses/(by|by-sa|by-nc|by-nc-sa|by-nd|by-nc-nd)/[0-9.]+|publicdomain/zero/[0-9.]+|publicdomain/mark/[0-9.]+)(/|$)',u.path))
+          def hebrew_count(s):
+              return sum(1488 <= ord(c) <= 1514 for c in s)
+          def category(s):
+              for term,cat in [('הלכה','הלכה'),('תלמוד','גמרא'),('גמרא','גמרא'),('משנה','משנה'),('חסידות','חסידות'),('מוסר','מוסר'),('קבלה','קבלה'),('תנ״ך','תנ״ך'),('פרשת','תנ״ך'),('תפילה','תפילה')]:
+                  if term in s: return cat
+              return 'ספרי קודש — לסיווג'
+          def get_json(url,params=None):
+              r=session.get(url,params=params,timeout=(10,35)); r.raise_for_status(); return r.json()
+          def qualify(url,size):
+              if size and size > MAX_BYTES: return None
+              with session.get(url,stream=True,timeout=(10,30)) as r:
+                  r.raise_for_status()
+                  host=urlparse(r.url).hostname or ''
+                  if not (host=='archive.org' or host.endswith('.archive.org')): return None
+                  if int(r.headers.get('Content-Length') or 0)>MAX_BYTES: return None
+                  stream=io.BytesIO()
+                  for chunk in r.iter_content(65536):
+                      stream.write(chunk)
+                      if stream.tell()>MAX_BYTES: return None
+                  if stream.getvalue()[:5]!=b'%PDF-': return None
+              stream.seek(0)
+              reader=PdfReader(stream,strict=False)
+              if reader.is_encrypted: return None
+              n=len(reader.pages)
+              if n<20: return None
+              positions=sorted({min(n-1,4),n//4,n//2,3*n//4,n-3})
+              counts=[hebrew_count(reader.pages[i].extract_text() or '') for i in positions]
+              if sum(c>=70 for c in counts)<4: return None
+              return n
+          candidates={}
+          if OUT.exists():
+              with OUT.open(encoding='utf-8-sig',newline='') as f:
+                  candidates={r['מזהה']:r for r in csv.DictReader(f)}
+          state=json.loads(STATE.read_text()) if STATE.exists() else {'page':1,'seen':[]}
+          seen=set(state['seen'])
+          query='mediatype:texts AND (language:heb OR language:hebrew OR language:he) AND year:[2000 TO 2099] AND (subject:(Torah OR Talmud OR Judaism OR Halakha OR Hebrew) OR title:(תורה OR הלכה OR גמרא OR משנה OR חסידות OR מוסר OR שו״ת OR יהדות)) AND licenseurl:*'
+          params={'q':query,'fl[]':'identifier','rows':25,'page':state['page'],'sort[]':'date desc','output':'json'}
+          data=get_json(BASE+'/advancedsearch.php',params)['response']
+          print('Search hits:',data['numFound'],'page:',state['page'])
+          tested=0; added=0; errors=0
+          known_urls=set()
+          with open('catalog.csv',encoding='utf-8-sig',newline='') as f:
+              known_urls={r['קישור הורדה'] for r in csv.DictReader(f)}
+          for doc in data['docs']:
+              ident=doc['identifier']
+              if ident in seen or 'ia:'+ident in candidates: continue
+              if tested>=MAX_PDFS: break
+              try:
+                  time.sleep(1)
+                  item=get_json(BASE+'/metadata/'+quote(ident,safe=''))
+                  md=item.get('metadata',{})
+                  if field(md.get('access-restricted-item')).lower()=='true': seen.add(ident); continue
+                  title=field(md.get('title')); author=field(md.get('creator'))
+                  year=re.match(r'^([0-9]{4})',field(md.get('year') or md.get('date')))
+                  license_url=field(md.get('licenseurl'))
+                  if not year or not MIN_YEAR<=int(year[1])<=datetime.date.today().year or not cc_license(license_url) or hebrew_count(title)<3 or not author:
+                      seen.add(ident); continue
+                  files=[f for f in item.get('files',[]) if f.get('name','').lower().endswith('.pdf') and f.get('source')=='original' and str(f.get('private','')).lower()!='true' and 'preview' not in f['name'].lower() and 'sample' not in f['name'].lower()]
+                  if not files: seen.add(ident); continue
+                  pdf=max(files,key=lambda f:int(f.get('size') or 0))
+                  url=BASE+'/download/'+quote(ident,safe='')+'/'+quote(pdf['name'],safe='')
+                  if url in known_urls: seen.add(ident); continue
+                  tested+=1
+                  pages=qualify(url,int(pdf.get('size') or 0))
+                  seen.add(ident)
+                  if not pages: continue
+                  text=title+' '+field(md.get('subject'))
+                  row=['ia:'+ident,title,author,category(text),year[1],'חיצוני','Internet Archive',url,url,'רישיון מוצהר במקור — דרושה בדיקת בעל זכות','לא','עבר בדיקת שכבת טקסט בעברית; נדרשת בדיקת מהדורה מלאה ועימוד',pages,license_url,'ממתין לאישור']
+                  candidates['ia:'+ident]=dict(zip(FIELDS,map(safe_cell,row))); added+=1
+                  print('Qualified:',ident,pages,'pages')
+              except Exception as e:
+                  errors+=1; print('Temporary source/PDF error:',ident,type(e).__name__)
+          with OUT.open('w',encoding='utf-8-sig',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=FIELDS);w.writeheader();w.writerows(candidates.values())
+          state['seen']=sorted(seen)[-10000:]
+          if tested<MAX_PDFS or all(d['identifier'] in seen for d in data['docs']):
+              state['page']=state['page']+1 if state['page']*25 < data['numFound'] else 1
+          STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2))
+          print('PDFs tested:',tested,'new candidates:',added,'total:',len(candidates),'temporary errors:',errors)
+          if errors and tested==0 and not added: raise RuntimeError('Source errors prevented qualification; retry later')
+          PY
+      - name: Save candidate index, not PDFs
+        run: |
+          git config user.name 'sifriyat-hakodesh-bot'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add book-candidates.csv discovery-state.json
+          if git diff --cached --quiet; then echo 'No catalog changes'; else git commit -m 'Discover modern Hebrew Torah PDF candidates'; git push; fi
