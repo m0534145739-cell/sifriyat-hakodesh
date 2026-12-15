@@ -58,7 +58,7 @@ jobs:
               with session.get(url,stream=True,timeout=(10,30)) as r:
                   r.raise_for_status()
                   host=urlparse(r.url).hostname or ''
-                  if not (host=='archive.org' or host.endswith('.archive.org') or host in ('orchotyosher.org','www.orchotyosher.org')): return None
+                  if not (host=='archive.org' or host.endswith('.archive.org') or host in ('orchotyosher.org','www.orchotyosher.org','rabbidanielcohen.co.il','www.rabbidanielcohen.co.il')): return None
                   if int(r.headers.get('Content-Length') or 0)>MAX_BYTES: return None
                   stream=io.BytesIO()
                   for chunk in r.iter_content(65536):
@@ -80,51 +80,56 @@ jobs:
                   candidates={r['מזהה']:r for r in csv.DictReader(f)}
           state=json.loads(STATE.read_text()) if STATE.exists() else {'page':1,'seen':[]}
           seen=set(state['seen'])
-          query='mediatype:texts AND (language:heb OR language:hebrew OR language:he) AND year:[2000 TO 2099] AND (subject:(Torah OR Talmud OR Judaism OR Halakha OR Hebrew) OR title:(תורה OR הלכה OR גמרא OR משנה OR חסידות OR מוסר OR שו״ת OR יהדות)) AND licenseurl:*'
-          params={'q':query,'fl[]':'identifier','rows':25,'page':state['page'],'sort[]':'date desc','output':'json'}
-          data=get_json(BASE+'/advancedsearch.php',params)['response']
-          print('Search hits:',data['numFound'],'page:',state['page'])
-          tested=0; added=0; errors=0
-          known_urls=set()
-          with open('catalog.csv',encoding='utf-8-sig',newline='') as f:
-              known_urls={r['קישור הורדה'] for r in csv.DictReader(f)}
-          for doc in data['docs']:
-              ident=doc['identifier']
-              if ident in seen or 'ia:'+ident in candidates: continue
-              if tested>=MAX_PDFS: break
-              try:
-                  time.sleep(1)
-                  item=get_json(BASE+'/metadata/'+quote(ident,safe=''))
-                  md=item.get('metadata',{})
-                  if field(md.get('access-restricted-item')).lower()=='true': seen.add(ident); continue
-                  title=field(md.get('title')); author=field(md.get('creator'))
-                  year=re.match(r'^([0-9]{4})',field(md.get('year') or md.get('date')))
-                  license_url=field(md.get('licenseurl'))
-                  if not year or not MIN_YEAR<=int(year[1])<=datetime.date.today().year or not cc_license(license_url) or hebrew_count(title)<3 or not author:
-                      seen.add(ident); continue
-                  files=[f for f in item.get('files',[]) if f.get('name','').lower().endswith('.pdf') and f.get('source')=='original' and str(f.get('private','')).lower()!='true' and 'preview' not in f['name'].lower() and 'sample' not in f['name'].lower()]
-                  if not files: seen.add(ident); continue
-                  pdf=max(files,key=lambda f:int(f.get('size') or 0))
-                  url=BASE+'/download/'+quote(ident,safe='')+'/'+quote(pdf['name'],safe='')
-                  if url in known_urls: seen.add(ident); continue
-                  tested+=1
-                  pages=qualify(url,int(pdf.get('size') or 0))
-                  seen.add(ident)
-                  if not pages: continue
-                  text=title+' '+field(md.get('subject'))
-                  row=['ia:'+ident,title,author,category(text),year[1],'חיצוני','Internet Archive',url,url,'רישיון מוצהר במקור — דרושה בדיקת בעל זכות','לא','עבר בדיקת שכבת טקסט בעברית; נדרשת בדיקת מהדורה מלאה ועימוד',pages,license_url,'ממתין לאישור']
-                  candidates['ia:'+ident]=dict(zip(FIELDS,map(safe_cell,row))); added+=1
-                  print('Qualified:',ident,pages,'pages')
-              except Exception as e:
-                  errors+=1; print('Temporary source/PDF error:',ident,type(e).__name__)
-          with OUT.open('w',encoding='utf-8-sig',newline='') as f:
-              w=csv.DictWriter(f,fieldnames=FIELDS);w.writeheader();w.writerows(candidates.values())
-          state['seen']=sorted(seen)[-10000:]
-          if tested<MAX_PDFS or all(d['identifier'] in seen for d in data['docs']):
-              state['page']=state['page']+1 if state['page']*25 < data['numFound'] else 1
+          # Priority 1: contemporary author's official book page, Torah only.
+          from bs4 import BeautifulSoup
+          from urllib.parse import urljoin, unquote
+          import hashlib
+          author_page='https://rabbidanielcohen.co.il/books/'
+          allowed_titles={"דרך ה'","היום לה'","מועדי ה'","שבת לה'","שער לה'"}
+          p=Path('catalog.csv')
+          with p.open(encoding='utf-8-sig',newline='') as f:
+              reader=csv.DictReader(f); cols=reader.fieldnames; rows=list(reader)
+          canon=lambda x: re.sub(r'[^א-תa-z0-9]','',unquote(urlparse(x).path).rstrip('/').split('/')[-1].lower())
+          existing={canon(r['קישור הורדה']) for r in rows}
+          existing_ids={r['מזהה'] for r in rows}
+          tried=set(state.get('daniel_seen',[])); checked=0; found=0
+          try:
+              r=session.get(author_page,timeout=(10,30)); r.raise_for_status()
+              soup=BeautifulSoup(r.text,'html.parser')
+              if 'בחינם' not in soup.get_text(' ',strip=True): raise ValueError('No explicit free download notice')
+              for a in soup.select('a[href]'):
+                  if checked>=6: break
+                  label=a.get_text(' ',strip=True)
+                  if 'PDF' not in label.upper() or 'הורד' not in label: continue
+                  u=urljoin(author_page,a['href']); parsed=urlparse(u)
+                  if parsed.scheme!='https' or parsed.hostname not in ('rabbidanielcohen.co.il','www.rabbidanielcohen.co.il') or not parsed.path.rstrip('/').lower().endswith('.pdf'): continue
+                  title=None
+                  for parent in list(a.parents)[:9]:
+                      headings=parent.find_all(['h2','h3'])
+                      if len(headings)>1: break
+                      if len(headings)==1:
+                          candidate=headings[0].get_text(' ',strip=True).replace('׳',"'").replace('’',"'")
+                          if candidate in allowed_titles: title=candidate; break
+                  if not title: continue
+                  key=canon(u); rid='rdc:'+hashlib.sha256(key.encode()).hexdigest()[:16]
+                  if key in existing or key in tried or rid in existing_ids: continue
+                  checked+=1
+                  try:
+                      time.sleep(1)
+                      pages=qualify(u,0)
+                      tried.add(key)
+                      if not pages: continue
+                      row=[rid,title,'הרב דניאל כהן','הלכה','','חיצוני','בדרכי ה׳',u,u,'המחבר מציע הורדה חופשית לצורך לימוד; קישור בלבד','לא','ספר הלכה מאת מחבר בן זמננו. עבר בדיקת טקסט עברי; שנת מהדורה לא אומתה.']
+                      rows.append(dict(zip(cols,row))); existing.add(key); existing_ids.add(rid); found+=1
+                      print('Author book qualified:',title,pages)
+                  except Exception as e: print('Author PDF issue:',type(e).__name__)
+              print('Small author site: checked',checked,'added',found)
+          except Exception as e: print('Small author source unavailable:',type(e).__name__,str(e)[:120])
+          state['daniel_seen']=sorted(tried)
+          if found:
+              with p.open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=cols); w.writeheader(); w.writerows(rows)
           STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2))
-          print('PDFs tested:',tested,'new candidates:',added,'total:',len(candidates),'temporary errors:',errors)
-          if errors and tested==0 and not added: raise RuntimeError('Source errors prevented qualification; retry later')
           # Official publisher downloads: link only, no rehosting or sync.
           from bs4 import BeautifulSoup
           from urllib.parse import urljoin, unquote
@@ -177,6 +182,55 @@ jobs:
               with catpath.open('w',encoding='utf-8-sig',newline='') as f:
                   w=csv.DictWriter(f,fieldnames=catfields); w.writeheader(); w.writerows(approved)
           STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2))
+          # Priority 3: large archive only once a week; candidate review only.
+          if datetime.date.today().weekday()==6:
+              try:
+                  query='mediatype:texts AND (language:heb OR language:hebrew OR language:he) AND year:[2000 TO 2099] AND (subject:(Torah OR Talmud OR Judaism OR Halakha) OR title:(תורה OR הלכה OR גמרא OR משנה OR חסידות OR מוסר OR שו״ת OR יהדות)) AND licenseurl:*'
+                  params={'q':query,'fl[]':'identifier','rows':25,'page':state['page'],'sort[]':'date desc','output':'json'}
+                  data=get_json(BASE+'/advancedsearch.php',params)['response']
+                  print('Search hits:',data['numFound'],'page:',state['page'])
+                  tested=0; added=0; errors=0
+                  known_urls=set()
+                  with open('catalog.csv',encoding='utf-8-sig',newline='') as f:
+                      known_urls={r['קישור הורדה'] for r in csv.DictReader(f)}
+                  for doc in data['docs']:
+                      ident=doc['identifier']
+                      if ident in seen or 'ia:'+ident in candidates: continue
+                      if tested>=MAX_PDFS: break
+                      try:
+                          time.sleep(1)
+                          item=get_json(BASE+'/metadata/'+quote(ident,safe=''))
+                          md=item.get('metadata',{})
+                          if field(md.get('access-restricted-item')).lower()=='true': seen.add(ident); continue
+                          title=field(md.get('title')); author=field(md.get('creator'))
+                          year=re.match(r'^([0-9]{4})',field(md.get('year') or md.get('date')))
+                          license_url=field(md.get('licenseurl'))
+                          if not year or not MIN_YEAR<=int(year[1])<=datetime.date.today().year or not cc_license(license_url) or hebrew_count(title)<3 or not author:
+                              seen.add(ident); continue
+                          files=[f for f in item.get('files',[]) if f.get('name','').lower().endswith('.pdf') and f.get('source')=='original' and str(f.get('private','')).lower()!='true' and 'preview' not in f['name'].lower() and 'sample' not in f['name'].lower()]
+                          if not files: seen.add(ident); continue
+                          pdf=max(files,key=lambda f:int(f.get('size') or 0))
+                          url=BASE+'/download/'+quote(ident,safe='')+'/'+quote(pdf['name'],safe='')
+                          if url in known_urls: seen.add(ident); continue
+                          tested+=1
+                          pages=qualify(url,int(pdf.get('size') or 0))
+                          seen.add(ident)
+                          if not pages: continue
+                          text=title+' '+field(md.get('subject'))
+                          row=['ia:'+ident,title,author,category(text),year[1],'חיצוני','Internet Archive',url,url,'רישיון מוצהר במקור — דרושה בדיקת בעל זכות','לא','עבר בדיקת שכבת טקסט בעברית; נדרשת בדיקת מהדורה מלאה ועימוד',pages,license_url,'ממתין לאישור']
+                          candidates['ia:'+ident]=dict(zip(FIELDS,map(safe_cell,row))); added+=1
+                          print('Qualified:',ident,pages,'pages')
+                      except Exception as e:
+                          errors+=1; print('Temporary source/PDF error:',ident,type(e).__name__)
+                  with OUT.open('w',encoding='utf-8-sig',newline='') as f:
+                      w=csv.DictWriter(f,fieldnames=FIELDS);w.writeheader();w.writerows(candidates.values())
+                  state['seen']=sorted(seen)[-10000:]
+                  if tested<MAX_PDFS or all(d['identifier'] in seen for d in data['docs']):
+                      state['page']=state['page']+1 if state['page']*25 < data['numFound'] else 1
+                  STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2))
+                  print('PDFs tested:',tested,'new candidates:',added,'total:',len(candidates),'temporary errors:',errors)
+                  if errors and tested==0 and not added: print('Archive source errors; retry later')
+              except Exception as e: print('Archive scan deferred:',type(e).__name__)
           PY
       - name: Save candidate index, not PDFs
         run: |
